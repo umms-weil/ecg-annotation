@@ -1,8 +1,11 @@
 """
-Draft persistence for waveform adjudication.
+Persistence for draft and completed waveform adjudications.
 
-The CSV stores the editable final timeline.
-The companion JSON stores comparison and review state.
+The CSV stores final intervals.
+The JSON stores comparison and resolution state.
+
+Ordinary paths remain in metadata. Filesystem operations use extended-length
+Windows paths through filesystem_path().
 
 Source annotator files are never modified.
 """
@@ -13,23 +16,33 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import stat
 import tempfile
+import uuid
 
+from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Mapping, Optional
-import shutil
-import uuid
+
 import numpy as np
 import pandas as pd
-from copy import deepcopy
+
+from software.src.adjudication.filesystem_paths import display_path, filesystem_path
 
 from .config import (
     ADJUDICATION_OUTPUT_COLUMNS,
     ADJUDICATION_SCHEMA_VERSION,
     ADJUDICATION_STATE_RECORD_TYPE,
+    MINIMUM_VALID_INTERVAL_SEC,
+    VALID_TERMINAL_EVENT_STATUSES,
     ComparisonStatus,
     InputReadinessStatus,
+)
+from .discovery import (
+    discover_source_annotation_files,
+    require_ready_source_annotation_files,
 )
 from .exceptions import (
     AdjudicationError,
@@ -46,22 +59,9 @@ from .models import (
     SourceAnnotationFile,
     ValidationIssue,
 )
-from .config import (
-    ADJUDICATION_OUTPUT_COLUMNS,
-    ADJUDICATION_SCHEMA_VERSION,
-    ADJUDICATION_STATE_RECORD_TYPE,
-    MINIMUM_VALID_INTERVAL_SEC,
-    VALID_TERMINAL_EVENT_STATUSES,
-    ComparisonStatus,
-    InputReadinessStatus,
-)
 from .paths import (
     ensure_adjudication_output_directory,
     get_adjudication_paths,
-)
-from .discovery import (
-    discover_source_annotation_files,
-    require_ready_source_annotation_files,
 )
 from .utilities import (
     _perf_log,
@@ -71,6 +71,63 @@ from .utilities import (
 )
 
 
+# =============================================================================
+# Filesystem helpers
+# =============================================================================
+
+def _file_exists(path: Path) -> bool:
+    """
+    Check for a regular file using a filesystem-safe path.
+
+    Only a missing path returns False. Permission and other filesystem errors
+    propagate to the existing error handlers.
+    """
+    try:
+        metadata = os.stat(filesystem_path(path))
+    except FileNotFoundError:
+        return False
+
+    return stat.S_ISREG(metadata.st_mode)
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Read bytes through a filesystem-safe path without changing the file."""
+    with open(filesystem_path(path), "rb") as handle:
+        return handle.read()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """Read a JSON object using the shared long-path-aware reader."""
+    value = json.loads(_read_bytes(path).decode("utf-8"))
+
+    if not isinstance(value, dict):
+        raise AdjudicationError(
+            f"Expected a JSON object in state file: {path}"
+        )
+
+    return value
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    """Copy an adjudication history file through filesystem-safe paths."""
+    shutil.copy2(
+        filesystem_path(source),
+        filesystem_path(destination),
+    )
+
+
+def _unlink_if_present(path: Path) -> None:
+    """Delete an adjudication output file, ignoring only a missing file."""
+    try:
+        os.unlink(filesystem_path(path))
+    except FileNotFoundError:
+        pass
+
+
+def _sha256(content: bytes) -> str:
+    """Return the SHA-256 fingerprint of file contents."""
+    return hashlib.sha256(content).hexdigest()
+
 
 # =============================================================================
 # Atomic file writing
@@ -78,16 +135,20 @@ from .utilities import (
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
     """
-    Write a file through a temporary file in the destination directory.
+    Write through a temporary file in the destination directory.
 
-    Replacement occurs only after the temporary file is fully written.
-    Atomicity applies to this individual file, not to the CSV/JSON pair.
+    Temporary-file creation, replacement, and cleanup all use Windows
+    extended-length paths when applicable.
+
+    Atomicity applies to one file, not the CSV/JSON pair.
     """
     descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.",
+        # A short prefix avoids duplicating a long output filename.
+        prefix=".adj_",
         suffix=".tmp",
-        dir=str(path.parent),
+        dir=filesystem_path(path.parent),
     )
+
     temporary_path = Path(temporary_name)
 
     try:
@@ -96,15 +157,12 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
 
-        os.replace(temporary_path, path)
+        os.replace(
+            filesystem_path(temporary_path),
+            filesystem_path(path),
+        )
     finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
-
-
-def _sha256(content: bytes) -> str:
-    """Return a content hash used to verify a matching CSV/state pair."""
-    return hashlib.sha256(content).hexdigest()
+        _unlink_if_present(temporary_path)
 
 
 # =============================================================================
@@ -115,10 +173,10 @@ def _validate_draft_intervals(
     intervals: list[AdjudicationInterval],
 ) -> None:
     """
-    Validate structural draft data while allowing unlabeled review regions.
+    Validate draft structure while allowing unresolved/unlabeled regions.
 
-    Drafts may contain short atomic comparison fragments. The final minimum
-    interval-length policy will be enforced during finalization.
+    Existing short comparison fragments may be saved in drafts. Editing
+    controls and finalization enforce their respective minimum-length rules.
     """
     if not intervals:
         raise InvalidAnnotationError("The final timeline is empty.")
@@ -155,16 +213,16 @@ def _capture_source_signature(
     source: SourceAnnotationFile,
 ) -> dict[str, Any]:
     """
-    Capture source-file identity, metadata, and content fingerprint.
+    Capture source metadata and content hash using a filesystem-safe path.
 
-    The content hash permits verification across different mount paths and
-    operating systems. Source CSVs are read only and never modified.
+    The stored path uses ordinary notation for cross-platform metadata.
     """
-    before = source.path.stat()
-    content = source.path.read_bytes()
-    after = source.path.stat()
+    operation_path = filesystem_path(source.path)
 
-    # Reject a source changing while its signature is being captured.
+    before = os.stat(operation_path)
+    content = _read_bytes(source.path)
+    after = os.stat(operation_path)
+
     if (
         before.st_size != after.st_size
         or before.st_mtime_ns != after.st_mtime_ns
@@ -174,7 +232,7 @@ def _capture_source_signature(
         )
 
     return {
-        "path": str(source.path),
+        "path": display_path(source.path),
         "username": source.username,
         "alias": source.alias,
         "size_bytes": int(after.st_size),
@@ -188,21 +246,10 @@ def _verify_source_signature(
     current_path: Optional[Path] = None,
 ) -> None:
     """
-    Verify a source using its currently discovered path.
+    Verify the source at its currently discovered path.
 
-    Parameters
-    ----------
-    signature : Mapping[str, Any]
-        Previously saved source signature.
-
-    current_path : pathlib.Path or None
-        Source path discovered on the current machine. When supplied, the
-        saved absolute path is historical metadata only.
-
-    Notes
-    -----
-    New signatures are verified by content hash. Legacy signatures without
-    hashes retain their original size/modification-time checks.
+    New signatures use size and content hash. Legacy signatures retain
+    size/modification-time verification.
     """
     path = (
         Path(current_path)
@@ -210,14 +257,14 @@ def _verify_source_signature(
         else Path(str(signature["path"]))
     )
 
-    if not path.is_file():
+    if not _file_exists(path):
         raise SourceFilesChangedError(
             f"Source annotation is missing at the current location: {path}"
         )
 
-    stat = path.stat()
+    metadata = os.stat(filesystem_path(path))
 
-    if stat.st_size != int(signature["size_bytes"]):
+    if metadata.st_size != int(signature["size_bytes"]):
         raise SourceFilesChangedError(
             f"Source annotation size changed: {path}"
         )
@@ -225,13 +272,12 @@ def _verify_source_signature(
     saved_hash = signature.get("sha256")
 
     if saved_hash:
-        before = stat
-        content = path.read_bytes()
-        after = path.stat()
+        content = _read_bytes(path)
+        after = os.stat(filesystem_path(path))
 
         if (
-            before.st_size != after.st_size
-            or before.st_mtime_ns != after.st_mtime_ns
+            metadata.st_size != after.st_size
+            or metadata.st_mtime_ns != after.st_mtime_ns
         ):
             raise SourceFilesChangedError(
                 f"Source annotation changed during verification: {path}"
@@ -244,8 +290,7 @@ def _verify_source_signature(
 
         return
 
-    # Preserve change protection for previously saved JSON files.
-    if stat.st_mtime_ns != int(signature["modified_ns"]):
+    if metadata.st_mtime_ns != int(signature["modified_ns"]):
         raise SourceFilesChangedError(
             "Source modification metadata differ from this legacy saved "
             f"session: {path}\n"
@@ -260,15 +305,11 @@ def _resolve_saved_sources(
     state: Mapping[str, Any],
 ) -> tuple[SourceAnnotationFile, SourceAnnotationFile]:
     """
-    Discover and verify saved annotators under the current record output path.
+    Locate and verify saved source users under the current record output path.
 
-    Saved usernames and A/B assignment are retained even if the global
-    configured annotator order has subsequently changed.
+    Preserve the saved A/B assignment rather than using historical mount paths.
     """
-    saved_sources = [
-        state["source_a"],
-        state["source_b"],
-    ]
+    saved_sources = [state["source_a"], state["source_b"]]
     signatures = state.get("source_signatures", [])
 
     if len(signatures) != 2:
@@ -289,21 +330,20 @@ def _resolve_saved_sources(
     )
 
     source_a, source_b = require_ready_source_annotation_files(discovered)
-    current_sources = [source_a, source_b]
 
-    for saved_source, signature, current_source in zip(
+    for saved, signature, current in zip(
         saved_sources,
         signatures,
-        current_sources,
+        (source_a, source_b),
     ):
-        if str(saved_source["alias"]) != current_source.alias:
+        if str(saved["alias"]) != current.alias:
             raise AdjudicationError(
                 "Saved annotator alias does not match current source ordering."
             )
 
         if (
             signature.get("username") is not None
-            and str(signature["username"]) != current_source.username
+            and str(signature["username"]) != current.username
         ):
             raise AdjudicationError(
                 "Source signature username does not match the saved annotator."
@@ -311,16 +351,17 @@ def _resolve_saved_sources(
 
         _verify_source_signature(
             signature,
-            current_path=current_source.path,
+            current_path=current.path,
         )
 
         print(
             "[ADJ] Source verified using current location:",
-            current_source.alias,
-            current_source.path,
+            current.alias,
+            current.path,
         )
 
     return source_a, source_b
+
 
 # =============================================================================
 # Draft saving
@@ -334,39 +375,16 @@ def save_adjudication_draft(
     selected_region_id: Optional[str] = None,
 ) -> Path:
     """
-    Save a draft final timeline and matching review-state JSON.
+    Save the final draft timeline and matching workflow-state JSON.
 
-    Parameters
-    ----------
-    record : Mapping[str, Any]
-        Loaded waveform record containing its output_path.
-
-    comparison : AdjudicationComparisonResult
-        Current final intervals and comparison/resolution state.
-
-    selected_interval_index : int or None
-        Final interval to select when resuming.
-
-    selected_region_id : str or None
-        Comparison region to restore when resuming.
-
-    Returns
-    -------
-    pathlib.Path
-        Successfully written draft CSV path.
-
-    Notes
-    -----
-    The state stores a CSV hash. If writing is interrupted between the two
-    file replacements, resume reports a mismatch rather than loading unrelated
-    CSV and JSON versions.
+    Return the ordinary CSV path only after both files are verified.
     """
     started = perf_counter()
 
     try:
         return _save_adjudication_draft_impl(
-            record=record,
-            comparison=comparison,
+            record,
+            comparison,
             selected_interval_index=selected_interval_index,
             selected_region_id=selected_region_id,
         )
@@ -389,7 +407,7 @@ def _save_adjudication_draft_impl(
     selected_region_id: Optional[str],
     allow_completed: bool = False,
 ) -> Path:
-    """Serialize and write one draft without UI behavior."""
+    """Serialize and write a draft without changing source files."""
     _validate_draft_intervals(comparison.prefilled_intervals)
 
     paths = get_adjudication_paths(
@@ -403,8 +421,7 @@ def _save_adjudication_draft_impl(
         ],
     )
 
-    # Completed-file reopening will be implemented separately.
-    if paths.complete_csv.exists() and not allow_completed:
+    if _file_exists(paths.complete_csv) and not allow_completed:
         raise AdjudicationError(
             "A completed adjudication exists. "
             "Load it and explicitly reopen it before saving a draft."
@@ -416,8 +433,6 @@ def _save_adjudication_draft_impl(
 
     for interval in comparison.prefilled_intervals:
         row = interval.to_dict()
-
-        # Persist explicit reviewer identity even for older in-memory models.
         row["user"] = comparison.adjudicator
         row["adjudicator"] = comparison.adjudicator
         rows.append(row)
@@ -427,10 +442,12 @@ def _save_adjudication_draft_impl(
     if "adjudicator" not in columns:
         columns.append("adjudicator")
 
-    csv_text = pd.DataFrame(rows).reindex(columns=columns).to_csv(
-        index=False,
+    csv_bytes = (
+        pd.DataFrame(rows)
+        .reindex(columns=columns)
+        .to_csv(index=False)
+        .encode("utf-8")
     )
-    csv_bytes = csv_text.encode("utf-8")
 
     state = {
         "schema_version": ADJUDICATION_SCHEMA_VERSION,
@@ -451,7 +468,6 @@ def _save_adjudication_draft_impl(
             _capture_source_signature(comparison.source_a),
             _capture_source_signature(comparison.source_b),
         ],
-        # Saved comparison context allows resume without recomputation.
         "annotator_a_intervals": [
             item.to_dict()
             for item in comparison.annotator_a_intervals
@@ -485,16 +501,14 @@ def _save_adjudication_draft_impl(
     _atomic_write_bytes(paths.draft_csv, csv_bytes)
     _atomic_write_bytes(paths.state_json, state_bytes)
 
-    # Verify both files before the UI reports success.
-    if _sha256(paths.draft_csv.read_bytes()) != state["csv_sha256"]:
+    if _sha256(_read_bytes(paths.draft_csv)) != state["csv_sha256"]:
         raise AdjudicationError("Draft CSV verification failed.")
 
-    saved_state = json.loads(paths.state_json.read_text(encoding="utf-8"))
-
-    if saved_state["csv_sha256"] != state["csv_sha256"]:
+    if _read_json(paths.state_json).get("csv_sha256") != state["csv_sha256"]:
         raise AdjudicationError("Draft state verification failed.")
 
     return paths.draft_csv
+
 
 # =============================================================================
 # First draft save after reopening
@@ -508,13 +522,10 @@ def save_reopened_adjudication_draft(
     selected_region_id: Optional[str] = None,
 ) -> Path:
     """
-    Archive completed output and save the first reopened draft.
+    Preserve the previous completion before saving the first reopened draft.
 
-    Completed CSV/JSON remain unchanged until this operation is requested.
-    A verified archive preserves the previous completed version before the
-    state JSON is replaced.
-
-    If draft saving fails, the previous completed JSON is restored.
+    Archive verification and draft verification must succeed before the active
+    completed CSV is removed.
     """
     started = perf_counter()
 
@@ -542,7 +553,7 @@ def _save_reopened_adjudication_draft_impl(
     selected_interval_index: Optional[int],
     selected_region_id: Optional[str],
 ) -> Path:
-    """Preserve completed output before saving reopened draft state."""
+    """Archive completed files and write reopened state using safe paths."""
     paths = get_adjudication_paths(
         record_output_path=record["output_path"],
         subject=comparison.subject,
@@ -554,13 +565,13 @@ def _save_reopened_adjudication_draft_impl(
         ],
     )
 
-    if not paths.complete_csv.is_file() or not paths.state_json.is_file():
+    if not _file_exists(paths.complete_csv) or not _file_exists(paths.state_json):
         raise AdjudicationError(
             "The completed CSV and JSON must both exist before reopening."
         )
 
-    original_state_bytes = paths.state_json.read_bytes()
-    completed_bytes = paths.complete_csv.read_bytes()
+    original_state_bytes = _read_bytes(paths.state_json)
+    completed_bytes = _read_bytes(paths.complete_csv)
     original_state = json.loads(original_state_bytes)
 
     if (
@@ -571,29 +582,31 @@ def _save_reopened_adjudication_draft_impl(
             "The completed CSV and JSON are inconsistent."
         )
 
-    # Keep previous completed versions outside normal draft/complete discovery.
     archive_directory = (
         paths.output_directory
         / "history"
         / uuid.uuid4().hex
     )
-    archive_directory.mkdir(parents=True, exist_ok=False)
+
+    os.makedirs(
+        filesystem_path(archive_directory),
+        exist_ok=False,
+    )
 
     archived_csv = archive_directory / paths.complete_csv.name
     archived_json = archive_directory / paths.state_json.name
 
-    shutil.copy2(paths.complete_csv, archived_csv)
-    shutil.copy2(paths.state_json, archived_json)
+    _copy_file(paths.complete_csv, archived_csv)
+    _copy_file(paths.state_json, archived_json)
 
     if (
-        archived_csv.read_bytes() != completed_bytes
-        or archived_json.read_bytes() != original_state_bytes
+        _read_bytes(archived_csv) != completed_bytes
+        or _read_bytes(archived_json) != original_state_bytes
     ):
         raise AdjudicationError(
             "Completed adjudication archive verification failed."
         )
 
-    # Reopened output must be a draft, regardless of old completion metadata.
     working = deepcopy(comparison)
 
     for interval in working.prefilled_intervals:
@@ -610,15 +623,13 @@ def _save_reopened_adjudication_draft_impl(
             allow_completed=True,
         )
     except Exception:
-        # Restore the complete state pairing. The archive remains available.
+        # Preserve the original complete CSV/JSON pairing after a failed save.
         _atomic_write_bytes(paths.state_json, original_state_bytes)
         raise
 
-    # Delete the old active COMPLETE file only after draft verification.
     try:
-        paths.complete_csv.unlink()
+        _unlink_if_present(paths.complete_csv)
     except OSError as exc:
-        # The JSON now identifies the verified draft as authoritative.
         print(
             "[ADJ] Draft saved; previous COMPLETE cleanup failed:",
             exc,
@@ -628,11 +639,15 @@ def _save_reopened_adjudication_draft_impl(
 
 
 # =============================================================================
-# Draft restoration helpers
+# Restoration helpers
 # =============================================================================
 
 def _restore_source(data: Mapping[str, Any]) -> SourceAnnotationFile:
-    """Restore source metadata from JSON."""
+    """
+    Restore historical source metadata without accessing its saved path.
+
+    Normal resume uses _resolve_saved_sources() to locate current source files.
+    """
     return SourceAnnotationFile(
         username=str(data["username"]),
         alias=str(data["alias"]),
@@ -646,7 +661,7 @@ def _restore_source(data: Mapping[str, Any]) -> SourceAnnotationFile:
 
 
 def _restore_region(data: Mapping[str, Any]) -> ComparisonRegion:
-    """Restore a comparison region and its explicit resolution state."""
+    """Restore a saved comparison region and explicit resolution state."""
     annotation_a = data.get("annotation_a")
     annotation_b = data.get("annotation_b")
 
@@ -672,7 +687,7 @@ def _restore_region(data: Mapping[str, Any]) -> ComparisonRegion:
 
 
 # =============================================================================
-# Draft loading
+# Draft and completed loading
 # =============================================================================
 
 def load_existing_adjudication(
@@ -680,23 +695,15 @@ def load_existing_adjudication(
     adjudicator: str,
 ) -> tuple[AdjudicationComparisonResult, dict[str, Any]]:
     """
-    Restore a draft or completed adjudication and its matching state JSON.
+    Restore the active CSV and state JSON using current source locations.
 
-    The JSON status identifies the authoritative CSV. A completed CSV may
-    temporarily coexist with a reopened draft after cleanup failure.
-
-    Returns
-    -------
-    tuple
-        Restored comparison and navigation/completion metadata.
+    The JSON status identifies the authoritative draft or completed CSV.
+    Source checks and saved adjudication integrity checks remain enforced.
     """
     started = perf_counter()
 
     try:
-        return _load_existing_adjudication_impl(
-            record,
-            adjudicator,
-        )
+        return _load_existing_adjudication_impl(record, adjudicator)
     except Exception as exc:
         print("[ADJ] Resume failed:", type(exc).__name__, exc)
         raise
@@ -711,13 +718,7 @@ def _load_existing_adjudication_impl(
     record: Mapping[str, Any],
     adjudicator: str,
 ) -> tuple[AdjudicationComparisonResult, dict[str, Any]]:
-    """
-    Restore saved adjudication using current-machine source paths.
-
-    The saved CSV and JSON remain authoritative for final decisions and
-    resolution state. Source annotations are located from the current record,
-    not from another machine's saved mount paths.
-    """
+    """Restore saved review decisions through filesystem-safe reads."""
     paths = get_adjudication_paths(
         record_output_path=record["output_path"],
         subject=record["subject"],
@@ -725,14 +726,12 @@ def _load_existing_adjudication_impl(
         adjudicator=adjudicator,
     )
 
-    if not paths.state_json.is_file():
+    if not _file_exists(paths.state_json):
         raise AdjudicationError(
             "No companion adjudication state JSON was found."
         )
 
-    state = json.loads(
-        paths.state_json.read_text(encoding="utf-8")
-    )
+    state = _read_json(paths.state_json)
 
     if state.get("schema_version") != ADJUDICATION_SCHEMA_VERSION:
         raise UnsupportedSchemaError(
@@ -755,7 +754,7 @@ def _load_existing_adjudication_impl(
             f"Unsupported saved adjudication status: {status!r}"
         )
 
-    if not csv_path.is_file():
+    if not _file_exists(csv_path):
         raise AdjudicationError(
             f"The state references a missing {status} CSV: {csv_path}"
         )
@@ -773,8 +772,7 @@ def _load_existing_adjudication_impl(
                 f"Saved {name} does not match the selected record/reviewer."
             )
 
-    # Verify adjudication output before restoring any data.
-    csv_bytes = csv_path.read_bytes()
+    csv_bytes = _read_bytes(csv_path)
 
     if _sha256(csv_bytes) != state.get("csv_sha256"):
         raise AdjudicationError(
@@ -783,7 +781,6 @@ def _load_existing_adjudication_impl(
             "or external modification."
         )
 
-    # Resolve the two annotator files using this machine's batch/output path.
     source_a, source_b = _resolve_saved_sources(record, state)
 
     columns = set(ADJUDICATION_OUTPUT_COLUMNS) | {"adjudicator"}
@@ -811,14 +808,9 @@ def _load_existing_adjudication_impl(
     for row in dataframe.to_dict(orient="records"):
         row["start"] = float(row["start"])
         row["end"] = float(row["end"])
-        row["waveform_complete"] = coerce_bool(
-            row["waveform_complete"]
-        )
+        row["waveform_complete"] = coerce_bool(row["waveform_complete"])
 
-        if (
-            row["user"] != adjudicator
-            or row["adjudicator"] != adjudicator
-        ):
+        if row["user"] != adjudicator or row["adjudicator"] != adjudicator:
             raise InvalidAnnotationError(
                 "Saved adjudication contains another reviewer."
             )
@@ -827,10 +819,7 @@ def _load_existing_adjudication_impl(
             name: row[name]
             for name in AdjudicationInterval.__dataclass_fields__
         }
-
-        final_intervals.append(
-            AdjudicationInterval(**fields)
-        )
+        final_intervals.append(AdjudicationInterval(**fields))
 
     _validate_draft_intervals(final_intervals)
 
@@ -849,7 +838,6 @@ def _load_existing_adjudication_impl(
             "Draft adjudication contains completion flags."
         )
 
-    # Restore saved review decisions without rebuilding the comparison.
     comparison = AdjudicationComparisonResult(
         adjudicator=adjudicator,
         subject=str(state["subject"]),
@@ -879,9 +867,7 @@ def _load_existing_adjudication_impl(
             ValidationIssue(**item)
             for item in state.get("validation_issues", [])
         ],
-        boundary_tolerance_sec=float(
-            state["boundary_tolerance_sec"]
-        ),
+        boundary_tolerance_sec=float(state["boundary_tolerance_sec"]),
         created_at=str(state["created_at"]),
     )
 
@@ -890,6 +876,7 @@ def _load_existing_adjudication_impl(
         "selected_region_id": state.get("selected_region_id"),
         "complete": is_complete,
     }
+
 
 # =============================================================================
 # Finalization validation
@@ -900,26 +887,7 @@ def validate_adjudication_for_finalization(
     waveform_start: float,
     waveform_end: float,
 ) -> list[str]:
-    """
-    Return errors preventing finalization.
-
-    Parameters
-    ----------
-    comparison : AdjudicationComparisonResult
-        Current final timeline and resolution state.
-
-    waveform_start, waveform_end : float
-        Loaded waveform bounds in floating-point UTC epoch seconds.
-
-    Returns
-    -------
-    list[str]
-        Empty when the adjudication is eligible for finalization.
-
-    Notes
-    -----
-    Validation does not change interval data or resolution state.
-    """
+    """Return validation errors without changing the final timeline."""
     started = perf_counter()
 
     try:
@@ -940,7 +908,7 @@ def _validate_adjudication_for_finalization_impl(
     waveform_start: float,
     waveform_end: float,
 ) -> list[str]:
-    """Check final coverage, labels, interval lengths, and resolution."""
+    """Check coverage, interval lengths, labels, and explicit resolution."""
     errors: list[str] = []
     intervals = comparison.prefilled_intervals
     epsilon = 1e-6
@@ -1046,12 +1014,9 @@ def save_completed_adjudication(
     terminal_event_comment: str,
 ) -> Path:
     """
-    Save a validated completed CSV and companion state JSON.
+    Save verified completed output using filesystem-safe operations.
 
-    A draft is saved first as a recovery copy. The draft is removed only after
-    the completed CSV and JSON have been written and verified.
-
-    This function works on a copy and never modifies source annotations.
+    A recovery draft is written first. Source files remain unchanged.
     """
     started = perf_counter()
 
@@ -1083,7 +1048,7 @@ def _save_completed_adjudication_impl(
     terminal_event_status: str,
     terminal_event_comment: str,
 ) -> Path:
-    """Write completed output while retaining a draft until verification."""
+    """Write completed output and remove the draft after verification."""
     errors = validate_adjudication_for_finalization(
         comparison,
         waveform_start,
@@ -1098,7 +1063,6 @@ def _save_completed_adjudication_impl(
 
     working = deepcopy(comparison)
 
-    # Save recoverable draft state before creating completed output.
     for interval in working.prefilled_intervals:
         interval.waveform_complete = False
         interval.terminal_event_status = ""
@@ -1144,7 +1108,7 @@ def _save_completed_adjudication_impl(
         .encode("utf-8")
     )
 
-    state = json.loads(paths.state_json.read_text(encoding="utf-8"))
+    state = _read_json(paths.state_json)
     state["status"] = "complete"
     state["updated_at"] = finalized_at
     state["finalized_at"] = finalized_at
@@ -1159,23 +1123,19 @@ def _save_completed_adjudication_impl(
     _atomic_write_bytes(paths.complete_csv, csv_bytes)
     _atomic_write_bytes(paths.state_json, state_bytes)
 
-    # CSV/JSON are separate writes; verify their pairing before reporting success.
-    if _sha256(paths.complete_csv.read_bytes()) != state["csv_sha256"]:
+    if _sha256(_read_bytes(paths.complete_csv)) != state["csv_sha256"]:
         raise AdjudicationError("Completed CSV verification failed.")
 
-    verified_state = json.loads(
-        paths.state_json.read_text(encoding="utf-8")
-    )
+    verified = _read_json(paths.state_json)
 
     if (
-        verified_state.get("status") != "complete"
-        or verified_state.get("csv_sha256") != state["csv_sha256"]
+        verified.get("status") != "complete"
+        or verified.get("csv_sha256") != state["csv_sha256"]
     ):
         raise AdjudicationError("Completed state verification failed.")
 
-    # A cleanup failure must not invalidate successfully saved completed output.
     try:
-        paths.draft_csv.unlink(missing_ok=True)
+        _unlink_if_present(paths.draft_csv)
     except OSError as exc:
         print("[ADJ] Completed output saved; draft cleanup failed:", exc)
 

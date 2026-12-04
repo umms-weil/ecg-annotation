@@ -6,9 +6,13 @@ from __future__ import annotations
 
 from time import perf_counter
 from typing import Optional
-
 import numpy as np
 import pandas as pd
+import os
+import stat
+from pathlib import Path
+
+from software.src.adjudication.filesystem_paths import display_path, filesystem_path
 
 from .config import (
     ANNOTATOR_ALIASES,
@@ -110,50 +114,48 @@ def _read_source_annotation_csv_impl(
     source: SourceAnnotationFile,
 ) -> pd.DataFrame:
     """
-    Read and perform basic schema checks on one source annotation CSV.
+    Read a source annotation CSV through a filesystem-safe path.
 
-    Parameters
-    ----------
-    source : SourceAnnotationFile
-        Source file metadata.
-
-    Returns
-    -------
-    pandas.DataFrame
-        Raw annotation data with original row numbers retained in
-        ``_source_row``.
-
-    Raises
-    ------
-    MissingInputError
-        If the source path is not an existing file.
-
-    InvalidAnnotationError
-        If the CSV cannot be read, is empty, or lacks required columns.
+    Ordinary paths remain in metadata and error messages. The file is opened
+    read-only, and timestamp strings are normalized separately afterward.
     """
-    source_path = (
-        source.path
-        .expanduser()
-        .resolve(strict=False)
+    source_path = Path(
+        os.path.abspath(
+            os.path.expanduser(display_path(source.path))
+        )
     )
+    operation_path = filesystem_path(source_path)
 
-    if not source_path.is_file():
+    try:
+        metadata = os.stat(operation_path)
+    except FileNotFoundError as exc:
         raise MissingInputError(
             f"Source annotation file does not exist: {source_path}"
+        ) from exc
+    except OSError as exc:
+        raise InvalidAnnotationError(
+            f"Could not inspect source annotation {source_path}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InvalidAnnotationError(
+            f"Source annotation path is not a regular file: {source_path}"
         )
 
     try:
-        # Read text-like values consistently. Start/end are converted
-        # explicitly below so floating-point epoch precision is retained.
-        dataframe = pd.read_csv(
-            source_path,
-            dtype="string",
-            keep_default_na=True,
-        )
+        # Pass an already-open handle to pandas so file opening explicitly
+        # uses the Windows extended path.
+        with open(operation_path, "rb") as handle:
+            dataframe = pd.read_csv(
+                handle,
+                dtype="string",
+                keep_default_na=True,
+            )
     except Exception as exc:
         raise InvalidAnnotationError(
-            f"Could not read source annotation CSV "
-            f"{source_path}: {exc}"
+            f"Could not read source annotation CSV {source_path}: "
+            f"{type(exc).__name__}: {exc}"
         ) from exc
 
     if dataframe.empty:
@@ -161,9 +163,8 @@ def _read_source_annotation_csv_impl(
             f"Source annotation CSV contains no rows: {source_path}"
         )
 
-    missing_columns = (
-        REQUIRED_ANNOTATION_COLUMNS
-        .difference(dataframe.columns)
+    missing_columns = REQUIRED_ANNOTATION_COLUMNS.difference(
+        dataframe.columns
     )
 
     if missing_columns:
@@ -174,15 +175,13 @@ def _read_source_annotation_csv_impl(
 
     dataframe = dataframe.copy()
 
-    # Preserve the original zero-based CSV data-row index for diagnostics.
-    # The CSV header is not included in this number.
+    # Preserve original zero-based CSV data-row positions for diagnostics.
     dataframe["_source_row"] = np.arange(
         len(dataframe),
         dtype=int,
     )
 
     return dataframe
-
 
 def normalize_source_annotation_dataframe(
     dataframe: pd.DataFrame,
@@ -686,47 +685,40 @@ def _load_source_annotation_pair_impl(
     list[AnnotationInterval],
 ]:
     """
-    Load both source timelines without timing or UI behavior.
+    Load two distinct source files without resolving mapped drives to UNC.
+
+    samefile() checks filesystem identity using operation-safe paths, preventing
+    two alternate paths to the same source from being accepted as two inputs.
     """
     if source_a.alias != ANNOTATOR_ALIASES[0]:
         raise AdjudicationError(
-            f"Expected first source alias "
-            f"{ANNOTATOR_ALIASES[0]!r}, but received "
-            f"{source_a.alias!r}."
+            f"Expected first source alias {ANNOTATOR_ALIASES[0]!r}; "
+            f"received {source_a.alias!r}."
         )
 
     if source_b.alias != ANNOTATOR_ALIASES[1]:
         raise AdjudicationError(
-            f"Expected second source alias "
-            f"{ANNOTATOR_ALIASES[1]!r}, but received "
-            f"{source_b.alias!r}."
+            f"Expected second source alias {ANNOTATOR_ALIASES[1]!r}; "
+            f"received {source_b.alias!r}."
         )
 
-    normalized_path_a = (
-        source_a.path
-        .expanduser()
-        .resolve(strict=False)
-    )
+    path_a = filesystem_path(source_a.path)
+    path_b = filesystem_path(source_b.path)
 
-    normalized_path_b = (
-        source_b.path
-        .expanduser()
-        .resolve(strict=False)
-    )
+    try:
+        same_source = os.path.samefile(path_a, path_b)
+    except OSError as exc:
+        raise InvalidAnnotationError(
+            "Could not verify source-file identities: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
-    if normalized_path_a == normalized_path_b:
+    if same_source:
         raise DuplicateInputError(
-            "Annotator A and Annotator B resolve to the same source file: "
-            f"{normalized_path_a}"
+            "Annotator A and Annotator B reference the same source file."
         )
 
-    intervals_a = load_source_annotation_intervals(
-        source_a
-    )
-
-    intervals_b = load_source_annotation_intervals(
-        source_b
-    )
+    intervals_a = load_source_annotation_intervals(source_a)
+    intervals_b = load_source_annotation_intervals(source_b)
 
     return intervals_a, intervals_b
-

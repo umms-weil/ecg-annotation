@@ -8,6 +8,10 @@ from __future__ import annotations
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Optional
+import os
+import stat
+
+from software.src.adjudication.filesystem_paths import display_path, filesystem_path
 
 from .config import (
     ADJUDICATION_FILENAME_PREFIX,
@@ -22,6 +26,38 @@ from .utilities import (
     _perf_log,
     clean_string,
 )
+
+# =============================================================================
+# Path normalization
+# =============================================================================
+
+def _ordinary_absolute_path(path: str | Path) -> Path:
+    """
+    Normalize an ordinary absolute path without expanding mapped drives.
+
+    Returned paths are suitable for application state and saved metadata.
+    """
+    return Path(
+        os.path.abspath(
+            os.path.expanduser(display_path(path))
+        )
+    )
+
+
+def _canonical_validation_path(path: str | Path) -> Path:
+    """
+    Resolve links for output-isolation checks using a filesystem-safe path.
+
+    Canonical paths are used only for validation, not returned as output paths.
+    This retains source-path protection without changing stored drive mappings.
+    """
+    ordinary_path = _ordinary_absolute_path(path)
+
+    resolved = Path(
+        filesystem_path(ordinary_path)
+    ).resolve(strict=False)
+
+    return Path(display_path(resolved))
 
 # =============================================================================
 # Adjudication paths and filenames
@@ -230,100 +266,63 @@ def validate_adjudication_paths(
     source_paths: Optional[list[str | Path]] = None,
 ) -> None:
     """
-    Validate that adjudication output is isolated from source annotations.
+    Verify that generated adjudication paths remain isolated from sources.
 
-    Parameters
-    ----------
-    paths : AdjudicationPaths
-        Generated adjudication paths.
+    Canonical paths account for filesystem links. All filesystem resolution
+    uses extended-length paths on Windows.
 
-    record_output_path : str or pathlib.Path
-        Waveform-record output directory containing annotator folders.
-
-    source_paths : list[str or Path] or None
-        Optional source annotation CSV paths to protect explicitly.
-
-    Raises
-    ------
-    AdjudicationPathError
-        If generated output is outside the expected record output directory,
-        is not inside the ``ADJUDICATION`` folder, overlaps a source file, or
-        uses a source annotator folder as its output location.
+    This function does not create, modify, or delete files.
     """
-    normalized_record_output = Path(
-        record_output_path
-    ).expanduser().resolve(strict=False)
+    record_output = _ordinary_absolute_path(record_output_path)
 
-    normalized_output_directory = (
+    expected_root = _canonical_validation_path(
+        record_output / ADJUDICATION_FOLDER_NAME
+    )
+    output_directory = _canonical_validation_path(
         paths.output_directory
-        .expanduser()
-        .resolve(strict=False)
     )
 
-    expected_adjudication_root = (
-        normalized_record_output
-        / ADJUDICATION_FOLDER_NAME
-    ).resolve(strict=False)
-
-    # Every adjudication output must remain below the waveform record's
-    # dedicated ADJUDICATION directory.
-    if not _path_is_relative_to(
-        normalized_output_directory,
-        expected_adjudication_root,
-    ):
+    if not _path_is_relative_to(output_directory, expected_root):
         raise AdjudicationPathError(
-            "Adjudication output directory is outside the expected "
-            f"ADJUDICATION folder: {normalized_output_directory}"
+            "Adjudication output is outside its dedicated directory: "
+            f"{paths.output_directory}"
         )
 
     generated_files = {
-        paths.draft_csv.expanduser().resolve(strict=False),
-        paths.complete_csv.expanduser().resolve(strict=False),
-        paths.state_json.expanduser().resolve(strict=False),
+        _canonical_validation_path(paths.draft_csv),
+        _canonical_validation_path(paths.complete_csv),
+        _canonical_validation_path(paths.state_json),
     }
 
+    if len(generated_files) != 3:
+        raise AdjudicationPathError(
+            "Draft, completed, and state paths must be distinct."
+        )
+
     for generated_file in generated_files:
-        if generated_file.parent != normalized_output_directory:
+        if generated_file.parent != output_directory:
             raise AdjudicationPathError(
-                "Generated adjudication file is not directly inside the "
-                f"adjudicator output directory: {generated_file}"
+                "Generated file is not directly inside the adjudicator folder: "
+                f"{generated_file}"
             )
 
-    if not source_paths:
-        return
+    for source_value in source_paths or []:
+        source = _canonical_validation_path(source_value)
 
-    for source_path_value in source_paths:
-        source_path = Path(
-            source_path_value
-        ).expanduser().resolve(strict=False)
-
-        # Generated adjudication files must never be the same files as source
-        # annotations.
-        if source_path in generated_files:
+        if source in generated_files:
             raise AdjudicationPathError(
-                "Adjudication output overlaps a source annotation file: "
-                f"{source_path}"
+                f"Output overlaps a source annotation: {source}"
             )
 
-        # The adjudicator output directory must not be an annotator's source
-        # folder.
-        if normalized_output_directory == source_path.parent:
+        if output_directory == source.parent:
             raise AdjudicationPathError(
-                "Adjudication output directory overlaps a source "
-                f"annotator folder: {source_path.parent}"
+                f"Output overlaps a source annotator folder: {source.parent}"
             )
 
-        # Source annotation files should never be located beneath the generated
-        # adjudicator directory.
-        if _path_is_relative_to(
-            source_path,
-            normalized_output_directory,
-        ):
+        if _path_is_relative_to(source, output_directory):
             raise AdjudicationPathError(
-                "A source annotation file is inside the adjudication "
-                f"output directory: {source_path}"
+                f"A source annotation is inside adjudication output: {source}"
             )
-
 
 def get_adjudication_paths(
     record_output_path: str | Path,
@@ -408,20 +407,19 @@ def _get_adjudication_paths_impl(
     allowed_adjudicators: Optional[list[str]] = None,
 ) -> AdjudicationPaths:
     """
-    Construct adjudication output paths without UI behavior.
+    Construct ordinary output paths without expanding mapped-drive letters.
 
-    This private implementation is called by the timed public wrapper.
+    Extended-length conversion occurs only when these paths are used for
+    filesystem operations.
     """
-    record_output = Path(
-        record_output_path
-    ).expanduser().resolve(strict=False)
-
     if not clean_string(record_output_path):
         raise AdjudicationPathError(
             "record_output_path cannot be blank."
         )
 
-    adjudicator_name = validate_adjudicator(
+    record_output = _ordinary_absolute_path(record_output_path)
+
+    reviewer = validate_adjudicator(
         adjudicator,
         allowed_adjudicators=allowed_adjudicators,
     )
@@ -429,43 +427,25 @@ def _get_adjudication_paths_impl(
     filename_base = build_adjudication_filename_base(
         subject=subject,
         file_tag=file_tag,
-        adjudicator=adjudicator_name,
+        adjudicator=reviewer,
         allowed_adjudicators=allowed_adjudicators,
     )
 
-    # Store adjudications separately from all source-user folders.
     output_directory = (
         record_output
         / ADJUDICATION_FOLDER_NAME
-        / adjudicator_name
-    )
-
-    draft_csv = (
-        output_directory
-        / f"{filename_base}.csv"
-    )
-
-    complete_csv = (
-        output_directory
-        / (
-            f"{filename_base}"
-            f"{COMPLETE_FILENAME_SUFFIX}.csv"
-        )
-    )
-
-    state_json = (
-        output_directory
-        / (
-            f"{filename_base}"
-            f"{ADJUDICATION_STATE_FILENAME_SUFFIX}"
-        )
+        / reviewer
     )
 
     paths = AdjudicationPaths(
         output_directory=output_directory,
-        draft_csv=draft_csv,
-        complete_csv=complete_csv,
-        state_json=state_json,
+        draft_csv=output_directory / f"{filename_base}.csv",
+        complete_csv=output_directory / (
+            f"{filename_base}{COMPLETE_FILENAME_SUFFIX}.csv"
+        ),
+        state_json=output_directory / (
+            f"{filename_base}{ADJUDICATION_STATE_FILENAME_SUFFIX}"
+        ),
     )
 
     validate_adjudication_paths(
@@ -475,7 +455,6 @@ def _get_adjudication_paths_impl(
     )
 
     return paths
-
 
 def ensure_adjudication_output_directory(
     paths: AdjudicationPaths,
@@ -532,25 +511,22 @@ def _ensure_adjudication_output_directory_impl(
     paths: AdjudicationPaths,
 ) -> Path:
     """
-    Create the adjudicator directory without timing or UI behavior.
+    Create the output directory through a filesystem-safe path.
+
+    Return the ordinary path for UI display and metadata.
     """
-    output_directory = (
+    output_directory = _ordinary_absolute_path(
         paths.output_directory
-        .expanduser()
-        .resolve(strict=False)
     )
+    operation_path = filesystem_path(output_directory)
 
-    # parents=True creates ADJUDICATION and the adjudicator folder as needed.
-    output_directory.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    os.makedirs(operation_path, exist_ok=True)
 
-    if not output_directory.is_dir():
+    metadata = os.stat(operation_path)
+
+    if not stat.S_ISDIR(metadata.st_mode):
         raise AdjudicationPathError(
-            "Adjudication output path was not created as a directory: "
-            f"{output_directory}"
+            f"Output path is not a directory: {output_directory}"
         )
 
     return output_directory
-

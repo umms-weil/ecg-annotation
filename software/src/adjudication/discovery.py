@@ -8,6 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Optional
+import os
+import stat
+
+from software.src.adjudication.filesystem_paths import display_path, filesystem_path
 
 from .config import (
     ANNOTATION_FILENAME_PREFIX,
@@ -32,44 +36,165 @@ from .utilities import (
 )
 
 # =============================================================================
+# Filesystem helpers
+# =============================================================================
+
+def _ordinary_absolute_path(path: str | Path) -> Path:
+    """
+    Return an ordinary absolute path without resolving filesystem links.
+
+    Lexical normalization preserves mapped-drive letters on Windows.
+    Extended-length prefixes are applied only during filesystem operations.
+    """
+    text = display_path(path)
+
+    return Path(
+        os.path.abspath(
+            os.path.expanduser(text)
+        )
+    )
+
+
+def _stat_if_present(path: Path) -> Optional[os.stat_result]:
+    """
+    Return file metadata, or None when the path genuinely does not exist.
+
+    Permission, authentication, and other filesystem errors are propagated.
+    They must not be silently classified as missing annotations.
+    """
+    try:
+        return os.stat(filesystem_path(path))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        print(
+            "[ADJ-DISCOVERY] Filesystem check failed:",
+            f"display_path={str(path)!r}",
+            f"filesystem_path={filesystem_path(path)!r}",
+            f"errno={exc.errno!r}",
+            f"winerror={getattr(exc, 'winerror', None)!r}",
+            f"error={exc!r}",
+        )
+        raise
+
+
+def _is_directory(path: Path) -> bool:
+    """Check directory metadata using a filesystem-safe path."""
+    metadata = _stat_if_present(path)
+
+    return (
+        metadata is not None
+        and stat.S_ISDIR(metadata.st_mode)
+    )
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Check file metadata using a filesystem-safe path."""
+    metadata = _stat_if_present(path)
+
+    return (
+        metadata is not None
+        and stat.S_ISREG(metadata.st_mode)
+    )
+
+
+def _annotation_candidates(
+    user_directory: str | Path,
+    subject: Any,
+    file_tag: Any,
+    username: Any,
+    *,
+    complete: bool,
+) -> list[Path]:
+    """
+    Find source filenames using extended-path-aware directory inspection.
+
+    Exact filenames retain priority. The existing constrained fallback rules
+    remain unchanged.
+    """
+    user_path = _ordinary_absolute_path(user_directory)
+
+    if not _is_directory(user_path):
+        return []
+
+    partial_name, complete_name = build_source_annotation_filenames(
+        subject=subject,
+        file_tag=file_tag,
+        username=username,
+    )
+
+    expected_name = complete_name if complete else partial_name
+    expected_path = user_path / expected_name
+
+    if _is_regular_file(expected_path):
+        return [expected_path]
+
+    subject_name = validate_filename_component(subject, "subject")
+    waveform_tag = validate_filename_component(file_tag, "file_tag")
+    annotator_name = validate_filename_component(
+        username,
+        "annotator username",
+    )
+
+    required_suffix = (
+        f"_{annotator_name}{COMPLETE_FILENAME_SUFFIX}.csv"
+        if complete
+        else f"_{annotator_name}.csv"
+    )
+
+    candidates: list[Path] = []
+
+    # Directory entries use filesystem-safe paths internally. Return ordinary
+    # paths constructed from their names rather than entry.path.
+    with os.scandir(filesystem_path(user_path)) as entries:
+        for entry in entries:
+            filename = entry.name
+
+            if not filename.startswith(f"{ANNOTATION_FILENAME_PREFIX}_"):
+                continue
+
+            if not filename.endswith(".csv"):
+                continue
+
+            if not complete and filename.endswith(
+                f"{COMPLETE_FILENAME_SUFFIX}.csv"
+            ):
+                continue
+
+            if (
+                waveform_tag not in filename
+                or subject_name not in filename
+                or not filename.endswith(required_suffix)
+            ):
+                continue
+
+            if entry.is_file():
+                candidates.append(user_path / filename)
+
+    return sorted(candidates, key=lambda path: path.name)
+
+# =============================================================================
 # Source annotation discovery
 # =============================================================================
 
-def get_file_modified_at_iso(
-    path: str | Path,
-) -> str:
+def get_file_modified_at_iso(path: str | Path) -> str:
     """
-    Return a file's modification time as an ISO-8601 UTC timestamp.
+    Return a source file's modification time as ISO-8601 UTC.
 
-    Parameters
-    ----------
-    path : str or pathlib.Path
-        Existing file path.
-
-    Returns
-    -------
-    str
-        Modification timestamp with microsecond precision and a trailing
-        ``Z``.
-
-    Raises
-    ------
-    OSError
-        If file metadata cannot be read.
+    Filesystem inspection uses extended Windows paths when required.
     """
-    file_path = Path(path).expanduser()
-
-    modified_epoch = file_path.stat().st_mtime
+    metadata = os.stat(
+        filesystem_path(_ordinary_absolute_path(path))
+    )
 
     return (
         datetime.fromtimestamp(
-            modified_epoch,
+            metadata.st_mtime,
             tz=timezone.utc,
         )
         .isoformat(timespec="microseconds")
         .replace("+00:00", "Z")
     )
-
 
 def build_source_annotation_filenames(
     subject: Any,
@@ -210,106 +335,17 @@ def find_complete_annotation_candidates(
     username: Any,
 ) -> list[Path]:
     """
-    Find completed source annotation files for one configured annotator.
+    Find completed source annotations in one configured user folder.
 
-    Parameters
-    ----------
-    user_directory : str or pathlib.Path
-        User-specific folder under the waveform record's output directory.
-
-    subject : Any
-        Subject identifier expected in the filename.
-
-    file_tag : Any
-        Waveform-record identifier expected in the filename.
-
-    username : Any
-        Configured source annotator username.
-
-    Returns
-    -------
-    list[pathlib.Path]
-        Sorted completed annotation candidates.
-
-    Notes
-    -----
-    The exact contract filename is preferred. A constrained fallback search is
-    used to support an existing completed annotation whose filename differs
-    slightly while still residing in the correct user and waveform folder.
+    Exact contract filenames are preferred. Returned paths use ordinary
+    notation for metadata and display.
     """
-    user_path = Path(
-        user_directory
-    ).expanduser().resolve(strict=False)
-
-    if not user_path.is_dir():
-        return []
-
-    _, expected_complete_filename = (
-        build_source_annotation_filenames(
-            subject=subject,
-            file_tag=file_tag,
-            username=username,
-        )
-    )
-
-    expected_complete_path = (
-        user_path
-        / expected_complete_filename
-    )
-
-    # The exact contract path is authoritative when present.
-    if expected_complete_path.is_file():
-        return [expected_complete_path]
-
-    subject_name = validate_filename_component(
-        subject,
-        "subject",
-    )
-    waveform_file_tag = validate_filename_component(
-        file_tag,
-        "file_tag",
-    )
-    annotator_name = validate_filename_component(
-        username,
-        "annotator username",
-    )
-
-    candidates: list[Path] = []
-
-    # Search only the configured user's immediate folder. Do not recurse into
-    # unrelated directories or the ADJUDICATION output tree.
-    for candidate in user_path.glob(
-        f"{ANNOTATION_FILENAME_PREFIX}_*"
-        f"{COMPLETE_FILENAME_SUFFIX}.csv"
-    ):
-        if not candidate.is_file():
-            continue
-
-        filename = candidate.name
-
-        # Require the selected record and configured username to appear in the
-        # fallback filename to avoid selecting an unrelated annotation file.
-        if waveform_file_tag not in filename:
-            continue
-
-        if subject_name not in filename:
-            continue
-
-        expected_user_suffix = (
-            f"_{annotator_name}"
-            f"{COMPLETE_FILENAME_SUFFIX}.csv"
-        )
-
-        if not filename.endswith(expected_user_suffix):
-            continue
-
-        candidates.append(
-            candidate.resolve(strict=False)
-        )
-
-    return sorted(
-        candidates,
-        key=lambda path: path.name,
+    return _annotation_candidates(
+        user_directory=user_directory,
+        subject=subject,
+        file_tag=file_tag,
+        username=username,
+        complete=True,
     )
 
 
@@ -320,104 +356,17 @@ def find_partial_annotation_candidates(
     username: Any,
 ) -> list[Path]:
     """
-    Find partial source annotation files for one configured annotator.
+    Find partial annotations for incomplete-input reporting.
 
-    Parameters
-    ----------
-    user_directory : str or pathlib.Path
-        User-specific annotation folder.
-
-    subject : Any
-        Subject identifier expected in the filename.
-
-    file_tag : Any
-        Waveform-record identifier expected in the filename.
-
-    username : Any
-        Configured source annotator username.
-
-    Returns
-    -------
-    list[pathlib.Path]
-        Sorted partial annotation candidates.
-
-    Notes
-    -----
-    Partial files are discovered only to report an incomplete input. They are
-    not treated as normal adjudication inputs.
+    Partial files are not accepted as normal adjudication inputs.
     """
-    user_path = Path(
-        user_directory
-    ).expanduser().resolve(strict=False)
-
-    if not user_path.is_dir():
-        return []
-
-    expected_partial_filename, _ = (
-        build_source_annotation_filenames(
-            subject=subject,
-            file_tag=file_tag,
-            username=username,
-        )
+    return _annotation_candidates(
+        user_directory=user_directory,
+        subject=subject,
+        file_tag=file_tag,
+        username=username,
+        complete=False,
     )
-
-    expected_partial_path = (
-        user_path
-        / expected_partial_filename
-    )
-
-    if expected_partial_path.is_file():
-        return [expected_partial_path]
-
-    subject_name = validate_filename_component(
-        subject,
-        "subject",
-    )
-    waveform_file_tag = validate_filename_component(
-        file_tag,
-        "file_tag",
-    )
-    annotator_name = validate_filename_component(
-        username,
-        "annotator username",
-    )
-
-    candidates: list[Path] = []
-
-    for candidate in user_path.glob(
-        f"{ANNOTATION_FILENAME_PREFIX}_*.csv"
-    ):
-        if not candidate.is_file():
-            continue
-
-        filename = candidate.name
-
-        # Completed files are not partial candidates.
-        if filename.endswith(
-            f"{COMPLETE_FILENAME_SUFFIX}.csv"
-        ):
-            continue
-
-        if waveform_file_tag not in filename:
-            continue
-
-        if subject_name not in filename:
-            continue
-
-        if not filename.endswith(
-            f"_{annotator_name}.csv"
-        ):
-            continue
-
-        candidates.append(
-            candidate.resolve(strict=False)
-        )
-
-    return sorted(
-        candidates,
-        key=lambda path: path.name,
-    )
-
 
 def make_source_annotation_file(
     username: str,
@@ -429,50 +378,23 @@ def make_source_annotation_file(
     readiness_message: str,
 ) -> SourceAnnotationFile:
     """
-    Create source-file metadata for discovery results.
+    Build source metadata while retaining an ordinary absolute path.
 
-    Parameters
-    ----------
-    username : str
-        Original source annotator username.
-
-    alias : str
-        Stable reviewer-facing alias.
-
-    path : pathlib.Path
-        Discovered or expected annotation path.
-
-    complete : bool
-        Whether the selected path is a completed annotation file.
-
-    readiness_status : InputReadinessStatus
-        Discovery readiness classification.
-
-    readiness_message : str
-        Human-readable status explanation.
-
-    Returns
-    -------
-    SourceAnnotationFile
-        Structured source-file metadata.
-
-    Notes
-    -----
-    Missing expected paths receive zero size and an empty modification
-    timestamp because no filesystem metadata exists.
+    Missing files receive zero size and an empty modification timestamp.
+    Filesystem access failures are propagated rather than reported as missing.
     """
-    normalized_path = (
-        Path(path)
-        .expanduser()
-        .resolve(strict=False)
-    )
+    ordinary_path = _ordinary_absolute_path(path)
+    metadata = _stat_if_present(ordinary_path)
 
-    if normalized_path.is_file():
-        size_bytes = int(
-            normalized_path.stat().st_size
-        )
-        modified_at = get_file_modified_at_iso(
-            normalized_path
+    if metadata is not None and stat.S_ISREG(metadata.st_mode):
+        size_bytes = int(metadata.st_size)
+        modified_at = (
+            datetime.fromtimestamp(
+                metadata.st_mtime,
+                tz=timezone.utc,
+            )
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
         )
     else:
         size_bytes = 0
@@ -481,14 +403,13 @@ def make_source_annotation_file(
     return SourceAnnotationFile(
         username=username,
         alias=alias,
-        path=normalized_path,
+        path=ordinary_path,
         size_bytes=size_bytes,
         modified_at=modified_at,
         complete=complete,
         readiness_status=readiness_status,
         readiness_message=readiness_message,
     )
-
 
 def discover_source_annotation_files(
     record_output_path: str | Path,
@@ -576,72 +497,46 @@ def _discover_source_annotation_files_impl(
     annotators: Optional[list[str]] = None,
 ) -> list[SourceAnnotationFile]:
     """
-    Discover completed source files without UI behavior.
+    Discover two configured source inputs using filesystem-safe operations.
 
-    This private implementation returns a result for every configured
-    annotator, even when a source file is missing or incomplete.
+    Missing or partial inputs produce readiness results. Access and other
+    filesystem failures propagate to the timed wrapper and UI error handling.
     """
     if not clean_string(record_output_path):
         raise AdjudicationPathError(
             "record_output_path cannot be blank."
         )
 
-    record_output = Path(
-        record_output_path
-    ).expanduser().resolve(strict=False)
+    record_output = _ordinary_absolute_path(record_output_path)
 
-    if not record_output.is_dir():
+    if not _is_directory(record_output):
         raise AdjudicationPathError(
             "Waveform record output directory does not exist: "
             f"{record_output}"
         )
 
-    source_users = normalize_source_annotators(
-        annotators
-    )
-
-    discovered_sources: list[
-        SourceAnnotationFile
-    ] = []
+    source_users = normalize_source_annotators(annotators)
+    discovered_sources: list[SourceAnnotationFile] = []
 
     for index, username in enumerate(source_users):
         alias = ANNOTATOR_ALIASES[index]
+        user_directory = record_output / username
 
-        user_directory = (
-            record_output
-            / username
+        _, complete_name = build_source_annotation_filenames(
+            subject=subject,
+            file_tag=file_tag,
+            username=username,
         )
+        expected_complete_path = user_directory / complete_name
 
-        expected_partial_name, expected_complete_name = (
-            build_source_annotation_filenames(
-                subject=subject,
-                file_tag=file_tag,
-                username=username,
-            )
-        )
-
-        expected_complete_path = (
-            user_directory
-            / expected_complete_name
-        )
-
-        expected_partial_path = (
-            user_directory
-            / expected_partial_name
-        )
-
-        # A missing user directory is classified separately from an invalid
-        # source file.
-        if not user_directory.is_dir():
+        if not _is_directory(user_directory):
             discovered_sources.append(
                 make_source_annotation_file(
                     username=username,
                     alias=alias,
                     path=expected_complete_path,
                     complete=False,
-                    readiness_status=(
-                        InputReadinessStatus.MISSING
-                    ),
+                    readiness_status=InputReadinessStatus.MISSING,
                     readiness_message=(
                         "Configured annotator folder does not exist."
                     ),
@@ -649,99 +544,65 @@ def _discover_source_annotation_files_impl(
             )
             continue
 
-        complete_candidates = (
-            find_complete_annotation_candidates(
-                user_directory=user_directory,
-                subject=subject,
-                file_tag=file_tag,
-                username=username,
-            )
+        completed = find_complete_annotation_candidates(
+            user_directory,
+            subject,
+            file_tag,
+            username,
         )
 
-        if len(complete_candidates) > 1:
+        if completed:
+            duplicate = len(completed) > 1
+
             discovered_sources.append(
                 make_source_annotation_file(
                     username=username,
                     alias=alias,
-                    path=complete_candidates[0],
+                    path=completed[0],
                     complete=True,
                     readiness_status=(
                         InputReadinessStatus.DUPLICATE
+                        if duplicate
+                        else InputReadinessStatus.READY
                     ),
                     readiness_message=(
                         "Multiple completed annotation files were found: "
-                        + ", ".join(
-                            candidate.name
-                            for candidate in complete_candidates
-                        )
+                        + ", ".join(path.name for path in completed)
+                        if duplicate
+                        else "Completed annotation input is ready."
                     ),
                 )
             )
             continue
 
-        if len(complete_candidates) == 1:
-            discovered_sources.append(
-                make_source_annotation_file(
-                    username=username,
-                    alias=alias,
-                    path=complete_candidates[0],
-                    complete=True,
-                    readiness_status=(
-                        InputReadinessStatus.READY
-                    ),
-                    readiness_message=(
-                        "Completed annotation input is ready."
-                    ),
-                )
-            )
-            continue
-
-        partial_candidates = (
-            find_partial_annotation_candidates(
-                user_directory=user_directory,
-                subject=subject,
-                file_tag=file_tag,
-                username=username,
-            )
+        partial = find_partial_annotation_candidates(
+            user_directory,
+            subject,
+            file_tag,
+            username,
         )
 
-        if partial_candidates:
-            discovered_sources.append(
-                make_source_annotation_file(
-                    username=username,
-                    alias=alias,
-                    path=partial_candidates[0],
-                    complete=False,
-                    readiness_status=(
-                        InputReadinessStatus.INCOMPLETE
-                    ),
-                    readiness_message=(
-                        "A partial annotation exists, but no completed "
-                        "annotation file was found."
-                    ),
-                )
-            )
-            continue
-
-        # The folder exists, but neither a complete nor partial annotation
-        # file exists for this waveform record.
         discovered_sources.append(
             make_source_annotation_file(
                 username=username,
                 alias=alias,
-                path=expected_complete_path,
+                path=partial[0] if partial else expected_complete_path,
                 complete=False,
                 readiness_status=(
-                    InputReadinessStatus.MISSING
+                    InputReadinessStatus.INCOMPLETE
+                    if partial
+                    else InputReadinessStatus.MISSING
                 ),
                 readiness_message=(
-                    "No annotation file was found for this waveform."
+                    "A partial annotation exists, but no completed "
+                    "annotation file was found."
+                    if partial
+                    else "No annotation file was found for this waveform."
                 ),
             )
         )
 
     return discovered_sources
-
 
 def require_ready_source_annotation_files(
     sources: list[SourceAnnotationFile],
@@ -801,51 +662,44 @@ def _require_ready_source_annotation_files_impl(
     sources: list[SourceAnnotationFile],
 ) -> tuple[SourceAnnotationFile, SourceAnnotationFile]:
     """
-    Validate source readiness without UI behavior.
+    Require two ready source inputs using extended-path-aware file checks.
     """
     if len(sources) != REQUIRED_ANNOTATOR_COUNT:
         raise AdjudicationError(
-            "Expected exactly "
-            f"{REQUIRED_ANNOTATOR_COUNT} source results, "
-            f"but received {len(sources)}."
+            f"Expected {REQUIRED_ANNOTATOR_COUNT} source results; "
+            f"received {len(sources)}."
         )
 
     for source in sources:
         status = source.readiness_status
 
-        if status == InputReadinessStatus.MISSING:
+        if status in {
+            InputReadinessStatus.MISSING,
+            InputReadinessStatus.INCOMPLETE,
+        }:
             raise MissingInputError(
-                f"{source.alias} ({source.username}) is missing: "
+                f"{source.alias} ({source.username}) is {status.value}: "
                 f"{source.readiness_message} "
                 f"Expected path: {source.path}"
             )
 
-        if status == InputReadinessStatus.INCOMPLETE:
-            raise MissingInputError(
-                f"{source.alias} ({source.username}) is incomplete: "
-                f"{source.readiness_message} "
-                f"Path: {source.path}"
-            )
-
         if status == InputReadinessStatus.DUPLICATE:
             raise DuplicateInputError(
-                f"{source.alias} ({source.username}) has duplicate "
-                f"inputs: {source.readiness_message}"
+                f"{source.alias} has duplicate inputs: "
+                f"{source.readiness_message}"
             )
 
         if status == InputReadinessStatus.INVALID:
             raise InvalidAnnotationError(
-                f"{source.alias} ({source.username}) is invalid: "
-                f"{source.readiness_message}"
+                f"{source.alias} is invalid: {source.readiness_message}"
             )
 
         if status != InputReadinessStatus.READY:
             raise AdjudicationError(
-                f"{source.alias} has unsupported readiness status: "
-                f"{status.value}"
+                f"{source.alias} has unsupported status: {status.value}"
             )
 
-        if not source.path.is_file():
+        if not _is_regular_file(source.path):
             raise MissingInputError(
                 f"Ready source file no longer exists: {source.path}"
             )
@@ -855,9 +709,7 @@ def _require_ready_source_annotation_files_impl(
                 f"Ready source is not marked complete: {source.path}"
             )
 
-    # Preserve the configured ordering and stable A/B alias assignment.
-    source_a = sources[0]
-    source_b = sources[1]
+    source_a, source_b = sources
 
     if source_a.alias != ANNOTATOR_ALIASES[0]:
         raise AdjudicationError(
@@ -870,4 +722,3 @@ def _require_ready_source_annotation_files_impl(
         )
 
     return source_a, source_b
-
